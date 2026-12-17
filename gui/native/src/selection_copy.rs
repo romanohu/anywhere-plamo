@@ -107,7 +107,7 @@ fn capture(
             if board.changeCount() != generation || !source_is_focused() {
                 break Err(super::UNAVAILABLE.into());
             }
-            if text.is_some_and(|text| !text.to_string().trim().is_empty()) {
+            if text.is_some_and(|text| super::has_text(&text.to_string())) {
                 // Chromium supplies text, rich formats, and source metadata
                 // sequentially under one ownership. Let that short write burst
                 // finish before restoring, then verify the generation again.
@@ -118,7 +118,7 @@ fn capture(
                 let text = board
                     .stringForType(&NSString::from_str("public.utf8-plain-text"))
                     .map(|text| text.to_string())
-                    .filter(|text| !text.trim().is_empty());
+                    .filter(|text| super::has_text(text));
                 if board.changeCount() != generation {
                     break Err(super::UNAVAILABLE.into());
                 }
@@ -148,37 +148,38 @@ pub fn read(source_pid: i32, source_is_focused: impl Fn() -> bool) -> Result<Str
     let menu = super::macos::copy_menu_item(source_pid);
     autoreleasepool(|_| {
         let board = NSPasteboard::generalPasteboard();
-        if let Some(item) = &menu {
-            let generation = board.changeCount();
-            let mut pressed = false;
-            let result = capture(
-                &board,
-                || {
-                    // Invoke Copy without sending input into the shell/editor.
-                    pressed = super::macos::press_copy_menu(item);
-                    if pressed {
-                        Ok(())
-                    } else {
-                        Err(super::UNAVAILABLE.into())
-                    }
-                },
-                &source_is_focused,
-                Duration::from_secs(1),
-            );
-            // Retry only a rejected action with an untouched clipboard and
-            // focus. An accepted but slow Copy must not race a second attempt.
-            if pressed || board.changeCount() != generation || !source_is_focused() {
-                return result;
-            }
-        }
-        // Apps without a usable Copy menu retain the keyboard fallback.
-        // Wait before snapshotting so a real copy while keys are held is saved.
-        let deadline = Instant::now() + Duration::from_secs(1);
+        // Wait before either Copy action: held Shift/Option can change the
+        // command a browser or terminal dispatches from its Edit menu.
+        let deadline = Instant::now() + Duration::from_secs(2);
         while unsafe { CGEventSourceFlagsState(1) } & 0x009e_0000 != 0 {
             if !source_is_focused() || Instant::now() >= deadline {
                 return Err(super::UNAVAILABLE.into());
             }
             sleep(POLL_INTERVAL);
+        }
+        if let Some(item) = &menu {
+            let generation = board.changeCount();
+            let mut attempted = false;
+            let result = capture(
+                &board,
+                || {
+                    attempted = true;
+                    super::macos::press_copy_menu(item)
+                        .then_some(())
+                        .ok_or_else(|| super::UNAVAILABLE.into())
+                },
+                &source_is_focused,
+                Duration::from_secs(1),
+            );
+            // AXPress can succeed without dispatching Copy to the web view.
+            // Only retry when no clipboard owner or focus change was observed.
+            if !attempted
+                || result.is_ok()
+                || board.changeCount() != generation
+                || !source_is_focused()
+            {
+                return result;
+            }
         }
         capture(
             &board,

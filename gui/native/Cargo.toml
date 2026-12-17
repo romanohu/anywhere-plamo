@@ -25,6 +25,8 @@ sha2 = "0.10"
 uuid = { version = "1", features = ["v4"] }
 image = { version = "0.25", default-features = false, features = ["png", "pnm"] }
 base64 = "0.22"
+flate2 = "1"
+tempfile = "3"
 
 anyplm-core = { path = "../../core" }
 tauri-plugin-single-instance = "2"
@@ -36,7 +38,7 @@ open = "5"
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
 libc = "0.2"
 wl-clipboard-rs = "0.9"
-x11rb = { version = "0.13", features = ["image", "composite"] }
+x11rb = { version = "0.13", features = ["image", "composite", "xfixes"] }
 raw-window-handle = "0.6"
 dbus = "0.9"
 

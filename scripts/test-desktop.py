@@ -828,6 +828,15 @@ def document_checks():
         wait("document.getElementById('document-translate').textContent === '訳し直す'", 180)
         assert text('document-status') == '翻訳完了', text('document-status')
 
+    def save():
+        click('document-save')
+        wait("!document.getElementById('document-save').disabled", 60)
+        status = text('document-status')
+        assert status.startswith('保存しました · '), status
+        path = Path(status.split(' · ', 1)[1])
+        assert path.parent == WORK / 'Downloads', path
+        return path.read_bytes()
+
     def sources():
         return js("""return Array.from(document.querySelectorAll('.document-block'), b=>{
           b.click();return document.getElementById('document-source').textContent});""")
@@ -835,9 +844,30 @@ def document_checks():
     js("""window.documentViolations=[];
       document.addEventListener('securitypolicyviolation',e=>documentViolations.push(e.blockedURI));""")
     upload(ROOT / 'tests/fixtures/document-layout.pdf', True)
+    if status['resident']:
+        wait("document.getElementById('document-status').textContent.includes('翻訳中')")
+        invoke('hide_window')
     finished()
+    if status['resident']:
+        assert not window_visible('main')
+        subprocess.run([str(APP)], env=env, capture_output=True, check=True, timeout=15)
+        wait("document.getElementById('document-dialog').open && !document.hidden")
+        check('hiding and reopening the window retains the file and its background work')
+    invoke('write_clipboard', {'text': 'Please open the window.'})
+    subprocess.run([str(APP), '--translate-clipboard'], env=env, capture_output=True, check=True, timeout=15)
+    select_window('popup')
+    wait("document.getElementById('source').value === 'Please open the window.'")
+    translated()
+    invoke('hide_window')
+    select_window('main')
+    assert js("return document.getElementById('document-dialog').open")
+    check('external translation opens separately and leaves the file intact')
     assert text('document-pages') == '/ 3'
-    assert not any(Path(f'/proc/{pid}/exe').resolve().name == 'ocr-worker' for pid in owned_processes())
+    assert js("return document.getElementById('document-page').value") == '1'
+    assert any(Path(f'/proc/{pid}/exe').resolve().name == 'ocr-worker' for pid in owned_processes())
+    data = save()
+    assert data.startswith(b'%PDF-') and data.count(b'/Type /Page ') == 3 and data.endswith(b'%%EOF\n')
+    check('all pages including an unseen scan translate and save before the first page turn')
     source = sources()
     assert any('Reading a paper should be simple.' in s and 'Translations appear in the same place.' in s for s in source), source
     assert not any('E = mc2' in s for s in source), source
@@ -859,11 +889,15 @@ def document_checks():
     wait("document.getElementById('document-zoom').textContent==='125%'")
     click('document-zoom')
     check('page translation copies to the actual clipboard and zoom remains aligned')
-    click('document-next'); finished()
+    click('document-next')
+    wait("!document.getElementById('document-page').disabled && !!document.querySelector('.document-block')")
+    assert text('document-translate') == '訳し直す'
     assert any(Path(f'/proc/{pid}/exe').resolve().name == 'ocr-worker' for pid in owned_processes())
     screenshot('document-scan.png')
     check('scanned PDF falls back to the actual local OCR')
-    click('document-next'); finished()
+    click('document-next')
+    wait("!document.getElementById('document-page').disabled && !!document.querySelector('.document-block')")
+    assert text('document-translate') == '訳し直す'
     source = sources()
     assert any('日本語の文章' in s for s in source), source
     assert any('한국어 문장을' in s for s in source), source
@@ -880,14 +914,26 @@ def document_checks():
         assert '홈' in source and '책' in source, source
         click('document-detail-close')
     screenshot('document-korean.png')
+    assert save().startswith(b'\x89PNG\r\n\x1a\n')
     check('image files use OCR and the same translated page view')
     click('document-translate')
     click('document-close')
     wait("!document.getElementById('document-dialog').open")
     wait("document.getElementById('document-canvas').width===0")
+    # A different target prevents a warm cache from finishing before Stop.
+    js("document.getElementById('target').value='fr'")
     upload(ROOT / 'tests/fixtures/document-layout.pdf')
+    wait("document.getElementById('document-status').textContent.includes('翻訳中')")
+    assert js("return document.getElementById('document-save').disabled")
+    click('document-next')
+    wait("document.getElementById('document-page').value === '2'")
+    click('document-translate')
+    wait("document.getElementById('document-translate').textContent === '再開'")
+    assert js("return document.getElementById('document-save').disabled")
+    click('document-translate')
     finished()
     click('document-close')
+    check('page navigation, stop and resume work during background translation')
     check('closing during translation cancels cleanly and another PDF can open')
     print('DOCUMENT NATIVE CHECKS PASSED', flush=True)
 
@@ -944,6 +990,9 @@ env = os.environ.copy()
 env['XDG_DATA_HOME'] = str(DATA)
 env['XDG_CONFIG_HOME'] = str(WORK / 'app-config')
 env['XDG_CACHE_HOME'] = str(WORK / 'app-cache')
+if args.document:
+    (WORK / 'app-config').mkdir(exist_ok=True)
+    (WORK / 'app-config/user-dirs.dirs').write_text(f'XDG_DOWNLOAD_DIR="{WORK}/Downloads"\n')
 env['XDG_SESSION_TYPE'] = 'x11'
 env.pop('WAYLAND_DISPLAY', None)
 log = (WORK / 'desktop.log').open('w')
