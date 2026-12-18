@@ -2,6 +2,8 @@ import { invoke, translateBlocks as translateBatch } from './backend';
 import { readingOrder, wrapText, type DocumentBlock } from './document-layout';
 import type { LocalPdf } from './document-pdf';
 
+interface PageText { blocks: DocumentBlock[]; outputs: string[] }
+
 export function initDocument(available: () => boolean): { close: () => Promise<void>; readonly active: boolean } {
   const element = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
   const dialog = element<HTMLDialogElement>('document-dialog');
@@ -14,11 +16,17 @@ export function initDocument(available: () => boolean): { close: () => Promise<v
   const pageInput = element<HTMLInputElement>('document-page');
   const original = element<HTMLButtonElement>('document-original');
   const translate = element<HTMLButtonElement>('document-translate');
+  const save = element<HTMLButtonElement>('document-save');
   const message = element('document-status');
   const detail = element('document-detail');
   let pdf: LocalPdf | null = null;
   let file: File | null = null;
-  let page = 1, count = 1, rotation = 0, zoom = 1, generation = 0;
+  // Keep only normalized text regions and results between pages.
+  const pages = new Map<number, PageText>();
+  const rotations = new Map<number, number>();
+  const ocrPages = new Set<number>();
+  let complete = false, saving = false, navigating = false;
+  let page = 1, count = 1, zoom = 1, generation = 0;
   let work: Promise<void> | null = null;
   let cancellation: Promise<void> | null = null;
   let nativePending = false;
@@ -30,17 +38,20 @@ export function initDocument(available: () => boolean): { close: () => Promise<v
 
   function controls(): void {
     const busy = !!work || !!cancellation;
-    for (const id of ['document-open', 'document-page', 'document-target', 'document-rotate', 'document-ocr']) {
-      element<HTMLButtonElement>(id).disabled = busy || (id !== 'document-open' && !file);
+    for (const id of ['document-open', 'document-target', 'document-rotate', 'document-ocr']) {
+      element<HTMLButtonElement>(id).disabled = busy || navigating || (id !== 'document-open' && !file);
     }
-    element<HTMLButtonElement>('document-previous').disabled = busy || page <= 1;
-    element<HTMLButtonElement>('document-next').disabled = busy || page >= count;
-    translate.disabled = !!cancellation || (!work && !blocks.length);
-    translate.textContent = work ? '中止' : '訳し直す';
+    pageInput.disabled = !file || saving || navigating || !!cancellation || count <= 1;
+    element<HTMLButtonElement>('document-previous').disabled = pageInput.disabled || page <= 1;
+    element<HTMLButtonElement>('document-next').disabled = pageInput.disabled || page >= count;
+    translate.disabled = !!cancellation || (!work && (!file || navigating));
+    translate.textContent = work ? '中止' : complete ? '訳し直す' : '再開';
+    save.disabled = busy || navigating || !complete || !Array.from(pages.values()).some(p => p.outputs.some(Boolean));
     original.disabled = !outputs.some(Boolean);
     element<HTMLButtonElement>('document-copy').disabled = !outputs.some(Boolean);
     element('document-ocr').hidden = !pdf;
-    pageInput.value = String(page); pageInput.max = String(count);
+    if (document.activeElement !== pageInput || navigating) pageInput.value = String(page);
+    pageInput.max = String(count);
     element('document-pages').textContent = `/ ${count}`;
   }
 
@@ -57,7 +68,7 @@ export function initDocument(available: () => boolean): { close: () => Promise<v
     element('document-output').focus();
   }
 
-  function background(block: DocumentBlock): string {
+  function background(block: DocumentBlock, canvas: HTMLCanvasElement): string {
     const context = canvas.getContext('2d', { willReadFrequently: true });
     if (!context) return '#fff';
     // Sample just outside the text, rather than painting white over dark pages.
@@ -72,6 +83,32 @@ export function initDocument(available: () => boolean): { close: () => Promise<v
     return `rgb(${color.join(',')})`;
   }
 
+  function fit(surface: HTMLCanvasElement, block: DocumentBlock, output: string, width: number, height: number, preview: boolean) {
+    const context = surface.getContext('2d')!;
+    const regionWidth = Math.max(1, block.width * width), regionHeight = Math.max(1, block.height * height);
+    const textWidth = Math.max(1, regionWidth - 2);
+    let font = Math.max(1, block.font * height * .92);
+    let lines: string[] = [];
+    const minimum = preview ? font * .65 : .1;
+    for (;;) {
+      context.font = `${font}px -apple-system, BlinkMacSystemFont, "Noto Sans CJK JP", sans-serif`;
+      lines = wrapText(output, textWidth, text => context.measureText(text).width);
+      if (lines.length * font * 1.2 <= regionHeight || font <= minimum) break;
+      font = Math.max(minimum, preview ? font - .5 : font * .9);
+    }
+    const maxLines = Math.max(1, Math.floor(regionHeight / (font * 1.2)));
+    const clipped = lines.length > maxLines;
+    if (clipped && preview) {
+      lines = lines.slice(0, maxLines);
+      let last = lines[maxLines - 1];
+      while (last && context.measureText(last + '…').width > textWidth) last = Array.from(last).slice(0, -1).join('');
+      lines[maxLines - 1] = last + '…';
+    }
+    const color = background(block, surface);
+    const dark = color.slice(4, -1).split(',').map(Number).reduce((a, b) => a + b, 0) < 384;
+    return { regionWidth, regionHeight, font, lines, clipped, color, dark };
+  }
+
   function layout(): void {
     layoutFrame = null;
     if (!dialog.open || !canvas.width) return;
@@ -79,32 +116,10 @@ export function initDocument(available: () => boolean): { close: () => Promise<v
     stage.style.width = `${width}px`;
     element('document-zoom').textContent = `${Math.round(zoom * 100)}%`;
     const height = width * canvas.height / canvas.width;
-    const context = canvas.getContext('2d');
-    if (!context) return;
     const fragment = document.createDocumentFragment();
     for (const [index, block] of blocks.entries()) {
       if (!outputs[index]) continue;
-      const regionWidth = Math.max(1, block.width * width), regionHeight = Math.max(1, block.height * height);
-      const textWidth = Math.max(1, regionWidth - 2);
-      let font = Math.max(1, block.font * height * .92);
-      let lines: string[] = [];
-      const minimum = font * .65;
-      for (;;) {
-        context.font = `${font}px -apple-system, BlinkMacSystemFont, "Noto Sans CJK JP", sans-serif`;
-        lines = wrapText(outputs[index], textWidth, text => context.measureText(text).width);
-        if (lines.length * font * 1.2 <= regionHeight || font <= minimum) break;
-        font = Math.max(minimum, font - .5);
-      }
-      const maxLines = Math.max(1, Math.floor(regionHeight / (font * 1.2)));
-      const clipped = lines.length > maxLines;
-      if (clipped) {
-        lines = lines.slice(0, maxLines);
-        let last = lines[maxLines - 1];
-        while (last && context.measureText(last + '…').width > textWidth) last = Array.from(last).slice(0, -1).join('');
-        lines[maxLines - 1] = last + '…';
-      }
-      const color = background(block);
-      const dark = color.slice(4, -1).split(',').map(Number).reduce((a, b) => a + b, 0) < 384;
+      const { regionWidth, regionHeight, font, lines, clipped, color, dark } = fit(canvas, block, outputs[index], width, height, true);
       const button = document.createElement('button'); button.className = 'document-block';
       button.style.cssText = `left:${block.x * 100}%;top:${block.y * 100}%;width:${regionWidth}px;height:${regionHeight}px;font-size:${font}px;color:${dark ? '#fff' : '#161616'};background:${color}`;
       button.textContent = lines.join('\n'); button.title = clipped ? 'クリックして全文を表示' : 'クリックして原文と訳文を表示';
@@ -130,10 +145,15 @@ export function initDocument(available: () => boolean): { close: () => Promise<v
 
   async function close(): Promise<void> {
     if (dialog.open) dialog.close();
+    void invoke('set_document_open', { open: false });
     const closingPdf = pdf; pdf = null;
     const destroying = closingPdf?.destroy().catch(() => {});
     await stop(); await destroying;
-    if (!dialog.open) { clear(); file = null; canvas.width = canvas.height = 0; }
+    if (!dialog.open) { reset(); file = null; canvas.width = canvas.height = 0; }
+  }
+
+  function reset(): void {
+    pages.clear(); rotations.clear(); ocrPages.clear(); complete = false; clear();
   }
 
   function run(task: (run: number) => Promise<void>): void {
@@ -149,12 +169,15 @@ export function initDocument(available: () => boolean): { close: () => Promise<v
 
   function current(run: number): boolean { return run === generation && dialog.open; }
 
-  async function recognize(run: number): Promise<DocumentBlock[]> {
-    message.textContent = '文字を読み取り中…';
-    const data = await new Promise<string>((resolve, reject) => canvas.toBlob(blob => {
+  function encode(canvas: HTMLCanvasElement): Promise<string> {
+    return new Promise<string>((resolve, reject) => canvas.toBlob(blob => {
       if (!blob) { reject(new Error('画像を読み込めません。')); return; }
       const reader = new FileReader(); reader.onload = () => resolve(String(reader.result)); reader.onerror = () => reject(reader.error); reader.readAsDataURL(blob);
     }, 'image/png'));
+  }
+
+  async function recognize(run: number, surface: HTMLCanvasElement): Promise<DocumentBlock[]> {
+    const data = await encode(surface);
     if (!current(run)) return [];
     nativePending = true;
     try {
@@ -163,29 +186,39 @@ export function initDocument(available: () => boolean): { close: () => Promise<v
     } finally { nativePending = false; }
   }
 
-  async function translateBlocks(run: number): Promise<void> {
+  async function translatePage(run: number, number: number, { blocks, outputs }: PageText): Promise<void> {
     const pending = blocks.map((block, index) => ({ text: block.text, index })).filter(block => !outputs[block.index]);
+    if (!pending.length) return;
     nativePending = true;
-    let truncated = false;
     try {
       await translateBatch(pending.map(block => block.text), target.value, true, () => current(run), event => {
         const index = pending[event.index].index;
-        if (event.kind === 'started') message.textContent = `翻訳中… ${index + 1} / ${blocks.length}`;
-        if (event.kind !== 'finished') return;
-        truncated ||= event.truncated;
-        if (!event.truncated) outputs[index] = event.text;
-        if (selected === index) element('document-output').textContent = outputs[index] ?? '';
+        if (event.kind === 'started') message.textContent = `翻訳中… ${number} / ${count} ページ · ${index + 1} / ${blocks.length}`;
+        if (event.kind !== 'finished' || event.truncated) return;
+        outputs[index] = event.text;
+        if (page !== number) return;
+        if (selected === index) element('document-output').textContent = event.text;
         paint(); controls();
-      });
-      if (current(run) && truncated) throw new Error('訳文が途中で止まりました。別のモデルで訳し直してください。');
+      }, true);
+      if (current(run) && blocks.some((_, i) => !outputs[i])) throw new Error('途中で止まった訳文があります。再開してください。');
     } finally { nativePending = false; }
-    if (current(run)) message.textContent = blocks.length ? '翻訳完了' : '文字が見つかりませんでした';
   }
 
-  async function readPage(run: number, forceOcr = false): Promise<void> {
-    clear(); message.textContent = 'ページを読み込み中…';
-    if (pdf) blocks = await pdf.page(page, canvas, rotation);
-    else if (file) {
+  function display(surface: HTMLCanvasElement): void {
+    canvas.width = surface.width; canvas.height = surface.height;
+    canvas.getContext('2d')!.drawImage(surface, 0, 0);
+    paint();
+  }
+
+  async function readPage(run: number, number: number, canvas: HTMLCanvasElement): Promise<void> {
+    message.textContent = `ページを読み込み中… ${number} / ${count}`;
+    const rotation = rotations.get(number) ?? 0;
+    let blocks: DocumentBlock[] = [];
+    if (pdf) {
+      const mode = ocrPages.has(number) ? 'render' : number === page ? 'read' : 'background';
+      blocks = (await pdf.page(number, canvas, rotation, mode)).blocks;
+      if (current(run) && number === page && mode !== 'background') display(canvas);
+    } else if (file) {
       const image = new Image(); const url = URL.createObjectURL(file);
       try {
         image.src = url; await image.decode();
@@ -201,22 +234,104 @@ export function initDocument(available: () => boolean): { close: () => Promise<v
       } finally { URL.revokeObjectURL(url); }
     }
     if (!current(run)) return;
-    paint();
-    if (!blocks.length || forceOcr) blocks = await recognize(run);
+    if (!pdf) display(canvas);
+    if (!blocks.length) {
+      message.textContent = `文字を読み取り中… ${number} / ${count} ページ`;
+      blocks = await recognize(run, canvas);
+    }
     if (!current(run)) return;
     if (blocks.reduce((total, block) => total + block.text.length, 0) > 100_000) throw new Error('このページは文字が多すぎます。');
-    await translateBlocks(run);
+    pages.set(number, { blocks, outputs: [] });
+  }
+
+  function showText(): void {
+    clear();
+    const data = pages.get(page);
+    if (data) { blocks = data.blocks; outputs = data.outputs; }
+    paint(); controls();
+  }
+
+  async function processPages(run: number): Promise<void> {
+    complete = false;
+    const surface = document.createElement('canvas');
+    const pending = new Set(Array.from({ length: count }, (_, i) => i + 1));
+    let failure = '';
+    while (current(run) && pending.size) {
+      const number = pending.has(page) ? page : pending.values().next().value!;
+      pending.delete(number);
+      try {
+        if (!pages.has(number)) await readPage(run, number, surface);
+        if (!current(run)) return;
+        if (number === page) showText();
+        await translatePage(run, number, pages.get(number)!);
+      } catch (error) {
+        if (!current(run) || String(error) === 'CANCELLED') throw error;
+        failure ||= `${number} ページ目 · ${String(error).replace(/^Error: /, '')}`;
+      }
+    }
+    if (!current(run)) return;
+    if (failure) throw new Error(failure);
+    complete = true;
+    message.textContent = Array.from(pages.values()).some(p => p.blocks.length) ? '翻訳完了' : '文字が見つかりませんでした';
+  }
+
+  function redraw(surface: HTMLCanvasElement, { blocks, outputs }: PageText): void {
+    const context = surface.getContext('2d')!;
+    const { width, height } = surface;
+    for (const [index, block] of blocks.entries()) {
+      const { regionWidth, regionHeight, lines, color, dark } = fit(surface, block, outputs[index], width, height, false);
+      const x = block.x * width, y = block.y * height;
+      context.save();
+      // Cover antialiased edges with an opaque, pixel-aligned background.
+      context.fillStyle = color;
+      context.fillRect(Math.floor(x), Math.floor(y), Math.ceil(x + regionWidth) - Math.floor(x), Math.ceil(y + regionHeight) - Math.floor(y));
+      context.beginPath(); context.rect(x, y, regionWidth, regionHeight); context.clip();
+      context.fillStyle = dark ? '#fff' : '#161616'; context.textBaseline = 'middle';
+      const step = regionHeight / lines.length;
+      lines.forEach((line, i) => context.fillText(line, x, y + (i + .5) * step, regionWidth));
+      context.restore();
+    }
+  }
+
+  async function exportFile(run: number): Promise<void> {
+    const surface = document.createElement('canvas');
+    let path: string | null = null;
+    try {
+      for (let number = 1; number <= count; number++) {
+        message.textContent = `保存中… ${number} / ${count} ページ`;
+        let size = null;
+        if (pdf) size = (await pdf.page(number, surface, rotations.get(number) ?? 0, 'render')).size;
+        else {
+          surface.width = canvas.width; surface.height = canvas.height;
+          surface.getContext('2d')!.drawImage(canvas, 0, 0);
+        }
+        if (!current(run)) return;
+        redraw(surface, pages.get(number)!);
+        const image = await encode(surface);
+        if (!current(run)) return;
+        path = await invoke<string | null>('export_document_page', { page: { name: file!.name, number, count, size, image } });
+        if (!current(run)) return;
+      }
+      if (!path) throw new Error('保存できませんでした。');
+      message.textContent = `保存しました · ${path}`;
+    } finally {
+      saving = false;
+      if (!path) await invoke('cancel_document_export');
+    }
   }
 
   function openFile(chosen: File): void {
-    if (!available() || work || cancellation) return;
-    if (!dialog.open) { target.value = element<HTMLSelectElement>('target').value; dialog.showModal(); }
+    if (!available() || work || cancellation || navigating) return;
+    if (!dialog.open) {
+      target.value = element<HTMLSelectElement>('target').value;
+      dialog.showModal(); void invoke('set_document_open', { open: true });
+    }
+    file = null; page = count = 1; zoom = 1; reset(); canvas.width = canvas.height = 0;
     run(async run => {
-      await pdf?.destroy(); pdf = null; file = null; clear(); canvas.width = canvas.height = 0;
+      await pdf?.destroy(); pdf = null;
       if (!current(run)) return;
       if (!/\.(pdf|png|jpe?g|webp)$/i.test(chosen.name)) throw new Error('PDF・PNG・JPEG・WebPを開けます。');
       if (chosen.size > 64 * 1024 * 1024) throw new Error('ファイルは64 MB以下にしてください。');
-      file = chosen; page = count = 1; rotation = 0; zoom = 1;
       showingOriginal = false; original.setAttribute('aria-pressed', 'false');
       element('document-title').textContent = chosen.name;
       message.textContent = 'ファイルを開いています…';
@@ -227,14 +342,28 @@ export function initDocument(available: () => boolean): { close: () => Promise<v
         if (!current(run)) return;
         pdf = new LocalPdf(data); count = await pdf.count();
       }
-      if (current(run)) { controls(); await readPage(run); }
+      if (current(run)) { file = chosen; controls(); await processPages(run); }
     });
   }
 
-  function changePage(next: number): void {
-    if (work || cancellation) return;
-    if (!Number.isInteger(next) || next < 1 || next > count || next === page) { controls(); return; }
-    page = next; view.scrollTop = 0; run(run => readPage(run));
+  async function changePage(next: number): Promise<void> {
+    if (!pdf || saving || cancellation || navigating) return;
+    if (!Number.isInteger(next) || next < 1 || next > count || next === page) { pageInput.value = String(page); return; }
+    const source = pdf;
+    navigating = true; controls();
+    try {
+      const surface = document.createElement('canvas');
+      await source.page(next, surface, rotations.get(next) ?? 0, 'render');
+      if (source !== pdf || !dialog.open) return;
+      page = next; view.scrollTop = 0; display(surface); showText();
+    } catch (error) {
+      if (source === pdf && dialog.open) message.textContent = String(error);
+    } finally { navigating = false; controls(); }
+  }
+
+  function restart(): void {
+    for (const data of pages.values()) data.outputs = [];
+    showText(); run(processPages);
   }
 
   element('document-button').addEventListener('click', () => { if (available()) input.click(); });
@@ -244,7 +373,7 @@ export function initDocument(available: () => boolean): { close: () => Promise<v
     const drag = event as DragEvent;
     if (!drag.dataTransfer?.types.includes('Files')) return;
     event.preventDefault();
-    if (!available() || work || cancellation) { drag.dataTransfer.dropEffect = 'none'; return; }
+    if (!available() || work || cancellation || navigating) { drag.dataTransfer.dropEffect = 'none'; return; }
     drag.dataTransfer.dropEffect = 'copy';
     if (name === 'drop') {
       if (drag.dataTransfer.files.length !== 1) { if (dialog.open) message.textContent = 'ファイルを1つずつ開いてください。'; return; }
@@ -256,13 +385,19 @@ export function initDocument(available: () => boolean): { close: () => Promise<v
   element('document-previous').addEventListener('click', () => changePage(page - 1));
   element('document-next').addEventListener('click', () => changePage(page + 1));
   pageInput.addEventListener('change', () => changePage(Number(pageInput.value)));
-  target.addEventListener('change', () => { outputs = []; paint(); run(translateBlocks); });
-  element('document-rotate').addEventListener('click', () => { rotation = (rotation + 90) % 360; run(run => readPage(run)); });
-  element('document-ocr').addEventListener('click', () => run(run => readPage(run, true)));
+  target.addEventListener('change', restart);
+  save.addEventListener('click', () => { saving = true; run(exportFile); });
+  element('document-rotate').addEventListener('click', () => {
+    rotations.set(page, ((rotations.get(page) ?? 0) + 90) % 360);
+    pages.delete(page); showText(); run(processPages);
+  });
+  element('document-ocr').addEventListener('click', () => {
+    ocrPages.add(page); pages.delete(page); showText(); run(processPages);
+  });
   original.addEventListener('click', () => { showingOriginal = !showingOriginal; original.setAttribute('aria-pressed', String(showingOriginal)); overlay.hidden = showingOriginal; });
   translate.addEventListener('click', () => {
     if (work) { void stop().then(() => { message.textContent = '中止しました'; }); return; }
-    outputs = []; paint(); run(translateBlocks);
+    if (complete) restart(); else run(processPages);
   });
   for (const [id, amount] of [['document-zoom-out', -.25], ['document-zoom-in', .25]] as const) element(id).addEventListener('click', () => { zoom = Math.max(.5, Math.min(3, zoom + amount)); paint(); });
   element('document-zoom').addEventListener('click', () => { zoom = 1; paint(); });

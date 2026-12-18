@@ -1,4 +1,4 @@
-//! Copy fallback for apps whose accessibility tree omits selected PDF text.
+//! Copy fallback for terminals and viewers whose accessibility tree omits selections.
 
 use core_foundation::base::{CFType, CFTypeRef, TCFType};
 use objc2::{
@@ -107,7 +107,7 @@ fn capture(
             if board.changeCount() != generation || !source_is_focused() {
                 break Err(super::UNAVAILABLE.into());
             }
-            if text.is_some_and(|text| !text.to_string().trim().is_empty()) {
+            if text.is_some_and(|text| super::has_text(&text.to_string())) {
                 // Chromium supplies text, rich formats, and source metadata
                 // sequentially under one ownership. Let that short write burst
                 // finish before restoring, then verify the generation again.
@@ -118,7 +118,7 @@ fn capture(
                 let text = board
                     .stringForType(&NSString::from_str("public.utf8-plain-text"))
                     .map(|text| text.to_string())
-                    .filter(|text| !text.trim().is_empty());
+                    .filter(|text| super::has_text(text));
                 if board.changeCount() != generation {
                     break Err(super::UNAVAILABLE.into());
                 }
@@ -145,18 +145,44 @@ pub fn read(source_pid: i32, source_is_focused: impl Fn() -> bool) -> Result<Str
     if source_pid <= 0 {
         return Err(super::UNAVAILABLE.into());
     }
-    // The shortcut fires on key-down. Do not send Command+C while its physical
-    // modifiers are still held (Control, Option, Shift, Command, or Fn).
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while unsafe { CGEventSourceFlagsState(1) } & 0x009e_0000 != 0 {
-        if !source_is_focused() || Instant::now() >= deadline {
-            return Err(super::UNAVAILABLE.into());
-        }
-        sleep(POLL_INTERVAL);
-    }
+    let menu = super::macos::copy_menu_item(source_pid);
     autoreleasepool(|_| {
+        let board = NSPasteboard::generalPasteboard();
+        // Wait before either Copy action: held Shift/Option can change the
+        // command a browser or terminal dispatches from its Edit menu.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while unsafe { CGEventSourceFlagsState(1) } & 0x009e_0000 != 0 {
+            if !source_is_focused() || Instant::now() >= deadline {
+                return Err(super::UNAVAILABLE.into());
+            }
+            sleep(POLL_INTERVAL);
+        }
+        if let Some(item) = &menu {
+            let generation = board.changeCount();
+            let mut attempted = false;
+            let result = capture(
+                &board,
+                || {
+                    attempted = true;
+                    super::macos::press_copy_menu(item)
+                        .then_some(())
+                        .ok_or_else(|| super::UNAVAILABLE.into())
+                },
+                &source_is_focused,
+                Duration::from_secs(1),
+            );
+            // AXPress can succeed without dispatching Copy to the web view.
+            // Only retry when no clipboard owner or focus change was observed.
+            if !attempted
+                || result.is_ok()
+                || board.changeCount() != generation
+                || !source_is_focused()
+            {
+                return result;
+            }
+        }
         capture(
-            &NSPasteboard::generalPasteboard(),
+            &board,
             || {
                 // Allocate both events before posting either, so allocation
                 // failure cannot leave a synthetic key-down without a key-up.

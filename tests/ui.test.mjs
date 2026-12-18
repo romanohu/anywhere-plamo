@@ -50,7 +50,7 @@ async function fixture(t, options = {}) {
     window.URL.createObjectURL = () => 'blob:document-test';
     window.URL.revokeObjectURL = () => {};
     window.Image = class { naturalWidth = 800; naturalHeight = 600; async decode() { if (options.documentDecodeError) throw new Error('画像を読み込めません'); } };
-    window.HTMLCanvasElement.prototype.getContext = () => ({ drawImage() {}, fillRect() {}, save() {}, restore() {}, translate() {}, rotate() {},
+    window.HTMLCanvasElement.prototype.getContext = () => ({ drawImage() {}, fillRect() {}, beginPath() {}, rect() {}, clip() {}, fillText() {}, save() {}, restore() {}, translate() {}, rotate() {},
       measureText: text => ({ width: Array.from(text).length * 6 }), getImageData: () => ({ data: [255, 255, 255, 255] }) });
     window.HTMLCanvasElement.prototype.toBlob = callback => callback(new window.Blob(['image'], { type: 'image/png' }));
   }
@@ -161,6 +161,11 @@ async function fixture(t, options = {}) {
             if (options.captureError) throw options.captureError;
             if (options.holdCapture) return new Promise(resolve => { finishCapture = resolve; });
             return captureResult(options.captureResults?.shift() ?? { kind: 'text', text: options.ocrText ?? 'Text in an image.' });
+          case 'set_document_open': return;
+          case 'export_document_page':
+            if (options.saveError) throw options.saveError;
+            return '/Downloads/image-translated.png';
+          case 'cancel_document_export': return;
           case 'recognize_camera': {
             if (options.cameraReadError) throw options.cameraReadError;
             const blocks = options.cameraBlocks ?? [{ text: 'Hello, world.', x: .1, y: .2, width: .6, height: .1 }];
@@ -322,6 +327,7 @@ async function fixture(t, options = {}) {
     moveLens() { listeners.get('lens-changed')?.({ payload: null }); },
     shortcutPressed(shortcut) { listeners.get('shortcut-pressed')?.({ payload: shortcut }); },
     closeWindow() { listeners.get('window-hidden')?.({ payload: null }); },
+    notifyOtherWindow() { listeners.get('clipboard-request')?.({ payload: null }); },
     request(text, selection = true) { pending = { text, selection, request: ++request }; listeners.get('clipboard-request')?.({ payload: null }); return request; },
     requestError(error) { pending = { text: null, error, request: ++request }; listeners.get('clipboard-request')?.({ payload: null }); return request; },
   };
@@ -2418,8 +2424,38 @@ test('image documents translate locally, toggle the original, reveal paragraphs 
   f.click('document-copy');
   await until(() => f.byId('document-status').textContent.includes('コピーしました'));
   assert.ok(f.clipboard());
+  f.click('document-save');
+  await until(() => f.byId('document-status').textContent.includes('image-translated.png'));
+  const page = f.calls.find(c => c.command === 'export_document_page').args.page;
+  assert.equal(page.name, 'image.png');
+  assert.equal(page.size, null);
+  assert.match(page.image, /^data:image\/png;base64,/);
   f.click('document-close');
   await until(() => !f.byId('document-dialog').open && f.byId('document-canvas').width === 0);
+});
+
+test('incomplete translations cannot be saved and can resume', async t => {
+  const options = { document: true, truncated: true };
+  const f = await fixture(t, options);
+  f.openDocument();
+  await until(() => f.byId('document-status').textContent.includes('途中で止まった'));
+  assert.equal(f.byId('document-save').disabled, true);
+  assert.equal(f.byId('document-translate').textContent, '再開');
+  options.truncated = false;
+  f.click('document-translate');
+  await until(() => !f.byId('document-save').disabled);
+  assert.equal(f.calls.filter(c => c.command === 'recognize_camera').length, 1);
+});
+
+test('a failed export cleans up and can be retried without translating again', async t => {
+  const f = await fixture(t, { document: true, saveError: '保存できません' });
+  f.openDocument();
+  await until(() => !f.byId('document-save').disabled);
+  f.click('document-save');
+  await until(() => f.byId('document-status').textContent === '保存できません');
+  assert.ok(f.calls.some(c => c.command === 'cancel_document_export'));
+  assert.equal(f.byId('document-save').disabled, false);
+  assert.ok(f.byId('document-overlay').children.length);
 });
 
 test('document cancellation waits for inference before a new file can run', async t => {
@@ -2427,6 +2463,11 @@ test('document cancellation waits for inference before a new file can run', asyn
   f.openDocument();
   await until(() => f.calls.some(c => c.command === 'translate'));
   const before = f.calls.filter(c => c.command === 'translate').length;
+  f.closeWindow();
+  f.notifyOtherWindow();
+  await until(() => f.calls.filter(c => c.command === 'take_pending_clipboard').length === 2);
+  assert.equal(f.byId('document-dialog').open, true);
+  assert.equal(f.byId('document-save').disabled, true);
   f.openDocument('another.png');
   assert.equal(f.calls.filter(c => c.command === 'translate').length, before);
   f.click('document-close');

@@ -63,8 +63,11 @@ export function pdfBlocks(items: PdfItem[], styles: Record<string, PdfStyle>, tr
     if (style?.vertical || Math.abs(Math.atan2(matrix[1], matrix[0])) > .15) continue;
     const height = Math.hypot(matrix[2], matrix[3]);
     const scale = Math.hypot(v[0], v[1]);
-    const region = { x: matrix[4] / pageWidth, y: (matrix[5] - height * (style?.ascent ?? .85)) / pageHeight,
-      width: item.width * scale / pageWidth, height: height * ((style?.ascent ?? .85) - (style?.descent ?? -.15)) / pageHeight };
+    // Substitute fonts can draw beyond the embedded font's nominal metrics.
+    // Neighbouring baselines below still bound each replacement.
+    const ascent = Math.max(.95, style?.ascent ?? 0), descent = Math.min(-.25, style?.descent ?? 0);
+    const region = { x: matrix[4] / pageWidth, y: (matrix[5] - height * ascent) / pageHeight,
+      width: item.width * scale / pageWidth, height: height * (ascent - descent) / pageHeight };
     if (region.width <= 0 || height <= 0 || !Object.values(region).every(Number.isFinite)
       || region.x >= 1 || region.y >= 1 || region.x + region.width <= 0 || region.y + region.height <= 0) continue;
     fragments.push({ ...region, text: item.str, font: height / pageHeight, regions: [region], baseline: matrix[5] / pageHeight, face: item.fontName });

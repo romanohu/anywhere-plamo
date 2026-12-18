@@ -1,4 +1,5 @@
 mod camera;
+mod document;
 mod lens;
 mod lens_select;
 mod model;
@@ -887,27 +888,35 @@ fn toggle_lens(app: &tauri::AppHandle) {
     });
 }
 
+fn translation_window(app: &tauri::AppHandle, selection: bool) -> &'static str {
+    // A request from outside the app must not replace an open file or its queue.
+    if app.state::<document::State>().open.load(Ordering::Relaxed)
+        || (selection
+            && app
+                .state::<AppState>()
+                .shortcut_popup
+                .load(Ordering::Relaxed))
+    {
+        "popup"
+    } else {
+        "main"
+    }
+}
+
 fn translate_clipboard(app: &tauri::AppHandle) {
-    let Some(request) = begin_request(app, "main", false) else {
+    let label = translation_window(app, false);
+    let Some(request) = begin_request(app, label, false) else {
         return;
     };
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let value = read_clipboard(app.clone()).await;
-        deliver_text(&app, "main", request, value, false);
+        deliver_text(&app, label, request, value, false);
     });
 }
 
 fn translate_selection(app: &tauri::AppHandle) {
-    let label = if app
-        .state::<AppState>()
-        .shortcut_popup
-        .load(Ordering::Relaxed)
-    {
-        "popup"
-    } else {
-        "main"
-    };
+    let label = translation_window(app, true);
     // A repeated shortcut must not replace an in-flight Copy with a busy error
     // and focus this window while the source app is still supplying its text.
     let Some(request) = begin_request(app, label, true) else {
@@ -1037,7 +1046,11 @@ pub fn run() {
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(update::State::default())
+        .manage(document::State::default())
         .invoke_handler(tauri::generate_handler![
+            document::set_document_open,
+            document::export_document_page,
+            document::cancel_document_export,
             ocr_model::get_korean_ocr,
             ocr_model::set_korean_ocr,
             ocr_model::download_korean_ocr,

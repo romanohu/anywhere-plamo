@@ -91,7 +91,7 @@
 
     <input type="file" id="document-file" accept=".pdf,.png,.jpg,.jpeg,.webp" hidden />
     <dialog id="document-dialog" aria-labelledby="document-title">
-      <div class="dialog-header"><h2 id="document-title">PDF・画像</h2><button class="text-button" id="document-open">開く</button><button class="icon-button" id="document-close" aria-label="ファイルを閉じる"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+      <div class="dialog-header"><h2 id="document-title">PDF・画像</h2><button class="text-button" id="document-open">開く</button><button class="text-button" id="document-save" disabled>訳文を保存</button><button class="icon-button" id="document-close" aria-label="ファイルを閉じる"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
       <div class="document-toolbar">
         <div class="document-navigation"><button class="icon-button" id="document-previous" aria-label="前のページ">‹</button><input id="document-page" type="number" min="1" value="1" aria-label="ページ" /><span id="document-pages">/ 1</span><button class="icon-button" id="document-next" aria-label="次のページ">›</button></div>
         <select id="document-target" aria-label="ファイルの翻訳先の言語"></select><button class="text-button" id="document-original" aria-pressed="false">原文</button>

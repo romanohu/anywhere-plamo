@@ -5,6 +5,10 @@
 #[path = "selection_copy.rs"]
 mod copy;
 
+#[cfg(target_os = "linux")]
+#[path = "selection_x11.rs"]
+mod x11;
+
 #[cfg(windows)]
 #[path = "selection_windows.rs"]
 mod windows;
@@ -20,10 +24,16 @@ fn validate(text: String) -> Result<String, String> {
     if text.encode_utf16().count() > crate::protocol::MAX_CHARACTERS {
         return Err(TOO_LONG.into());
     }
-    if text.trim().is_empty() {
+    if !has_text(&text) {
         return Err(UNAVAILABLE.into());
     }
     Ok(text)
+}
+
+fn has_text(text: &str) -> bool {
+    // Web editors use zero-width placeholders and embedded-object markers.
+    text.chars()
+        .any(|ch| !ch.is_whitespace() && !matches!(ch, '\u{200b}' | '\u{feff}' | '\u{fffc}'))
 }
 
 #[cfg(target_os = "linux")]
@@ -39,6 +49,10 @@ fn read_platform() -> Result<String, String> {
         let (pipe, _) = get_contents(ClipboardType::Primary, Seat::Unspecified, MimeType::Text)
             .map_err(|_| UNAVAILABLE.to_owned())?;
         return read_pipe(pipe, std::time::Duration::from_secs(2));
+    }
+
+    if let Some(result) = x11::browser_copy() {
+        return result;
     }
 
     // arboard bounds an X11 owner's response and incremental-transfer inactivity.
@@ -131,9 +145,11 @@ fn read_platform() -> Result<String, String> {
 #[cfg(target_os = "macos")]
 mod macos {
     use core_foundation::{
+        array::CFArray,
         base::{Boolean, CFType, CFTypeID, CFTypeRef, TCFType},
         boolean::CFBoolean,
         dictionary::{CFDictionary, CFDictionaryRef},
+        number::CFNumber,
         string::{CFString, CFStringRef},
     };
 
@@ -142,6 +158,7 @@ mod macos {
     extern "C" {
         fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> Boolean;
         fn AXUIElementCreateSystemWide() -> CFTypeRef;
+        fn AXUIElementCreateApplication(pid: i32) -> CFTypeRef;
         fn AXUIElementGetTypeID() -> CFTypeID;
         fn AXUIElementGetPid(element: CFTypeRef, pid: *mut i32) -> i32;
         fn AXUIElementSetMessagingTimeout(element: CFTypeRef, timeout: f32) -> i32;
@@ -156,6 +173,7 @@ mod macos {
             parameter: CFTypeRef,
             value: *mut CFTypeRef,
         ) -> i32;
+        fn AXUIElementPerformAction(element: CFTypeRef, action: CFStringRef) -> i32;
     }
 
     fn attribute(element: &CFType, name: &str) -> Result<CFType, String> {
@@ -175,20 +193,9 @@ mod macos {
         Ok(unsafe { CFType::wrap_under_create_rule(value) })
     }
 
-    fn selected_text(element: &CFType) -> Result<String, String> {
-        if let Ok(value) = attribute(element, "AXSelectedText") {
-            if let Some(text) = value.downcast::<CFString>() {
-                let text = text.to_string();
-                if !text.trim().is_empty() {
-                    return Ok(text);
-                }
-            }
-        }
-
-        // Web content can expose its selection as text markers instead of
-        // AXSelectedText (including selections spanning multiple DOM nodes).
-        let range = attribute(element, "AXSelectedTextMarkerRange")?;
-        let name = CFString::new("AXStringForTextMarkerRange");
+    fn range_text(element: &CFType, range: &str, query: &str) -> Option<String> {
+        let range = attribute(element, range).ok()?;
+        let name = CFString::new(query);
         let mut value = std::ptr::null();
         // The opaque range comes from this same element. Copy owns its result.
         let result = unsafe {
@@ -200,12 +207,52 @@ mod macos {
             )
         };
         if result != 0 || value.is_null() {
-            return Err(super::UNAVAILABLE.into());
+            return None;
         }
         unsafe { CFType::wrap_under_create_rule(value) }
             .downcast::<CFString>()
             .map(|text| text.to_string())
-            .ok_or_else(|| super::UNAVAILABLE.to_owned())
+            .filter(|text| super::has_text(text))
+    }
+
+    fn selected_text(mut element: CFType) -> Option<String> {
+        // A link or editor can have focus while the surrounding web area
+        // owns the selection. Only walk the focused branch, never other tabs.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(350);
+        for _ in 0..10 {
+            if element.type_of() != unsafe { AXUIElementGetTypeID() }
+                || std::time::Instant::now() >= deadline
+            {
+                break;
+            }
+            unsafe { AXUIElementSetMessagingTimeout(element.as_CFTypeRef(), 0.12) };
+            let role = attribute(&element, "AXRole")
+                .ok()
+                .and_then(|role| role.downcast::<CFString>())
+                .map(|role| role.to_string())
+                .unwrap_or_default();
+            if matches!(role.as_str(), "AXWindow" | "AXApplication") {
+                break;
+            }
+            let text = attribute(&element, "AXSelectedText")
+                .ok()
+                .and_then(|value| value.downcast::<CFString>())
+                .map(|value| value.to_string())
+                .filter(|text| super::has_text(text))
+                .or_else(|| {
+                    range_text(
+                        &element,
+                        "AXSelectedTextMarkerRange",
+                        "AXStringForTextMarkerRange",
+                    )
+                })
+                .or_else(|| range_text(&element, "AXSelectedTextRange", "AXStringForRange"));
+            if text.is_some() || role == "AXWebArea" {
+                return text;
+            }
+            element = attribute(&element, "AXParent").ok()?;
+        }
+        None
     }
 
     fn focused_pid(system: &CFType) -> Result<i32, String> {
@@ -218,6 +265,70 @@ mod macos {
             return Err(super::UNAVAILABLE.into());
         }
         Ok(pid)
+    }
+
+    pub(super) fn copy_menu_item(pid: i32) -> Option<CFType> {
+        use std::{
+            collections::VecDeque,
+            time::{Duration, Instant},
+        };
+
+        let raw = unsafe { AXUIElementCreateApplication(pid) };
+        if raw.is_null() {
+            return None;
+        }
+        let app = unsafe { CFType::wrap_under_create_rule(raw) };
+        // Menu lookup must not strand selection translation in an unresponsive app.
+        unsafe { AXUIElementSetMessagingTimeout(app.as_CFTypeRef(), 0.15) };
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let menu = attribute(&app, "AXMenuBar").ok()?;
+        let mut pending = VecDeque::from([(menu, 0)]);
+        let mut remaining = 256;
+        while let Some((element, depth)) = pending.pop_front() {
+            if Instant::now() >= deadline {
+                break;
+            }
+            // AX menu modifiers are not CGEvent flags: zero means Command only.
+            // Match the shortcut, so localized Copy titles work as well.
+            let command = attribute(&element, "AXMenuItemCmdChar")
+                .ok()
+                .and_then(|value| value.downcast::<CFString>());
+            if command.is_some_and(|value| value.to_string().eq_ignore_ascii_case("c")) {
+                let modifiers = attribute(&element, "AXMenuItemCmdModifiers")
+                    .ok()
+                    .and_then(|value| value.downcast::<CFNumber>())
+                    .and_then(|value| value.to_i64());
+                let enabled = attribute(&element, "AXEnabled")
+                    .ok()
+                    .and_then(|value| value.downcast::<CFBoolean>());
+                if modifiers == Some(0) && enabled.is_some_and(bool::from) {
+                    return Some(element);
+                }
+            }
+            if depth >= 4 || remaining == 0 {
+                continue;
+            }
+            if let Some(children) = attribute(&element, "AXChildren")
+                .ok()
+                .and_then(|value| value.downcast::<CFArray>())
+            {
+                for child in children.iter().take(remaining) {
+                    // AXChildren contains retained AX elements; the queue must
+                    // keep its own reference after the array is released.
+                    let child = unsafe { CFType::wrap_under_get_rule(*child) };
+                    if child.type_of() == unsafe { AXUIElementGetTypeID() } {
+                        pending.push_back((child, depth + 1));
+                        remaining -= 1;
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub(super) fn press_copy_menu(item: &CFType) -> bool {
+        let action = CFString::new("AXPress");
+        unsafe { AXUIElementPerformAction(item.as_CFTypeRef(), action.as_concrete_TypeRef()) == 0 }
     }
 
     pub fn read() -> Result<String, String> {
@@ -236,18 +347,16 @@ mod macos {
         let system = unsafe { CFType::wrap_under_create_rule(system) };
         unsafe { AXUIElementSetMessagingTimeout(system.as_CFTypeRef(), 2.0) };
         let source_pid = focused_pid(&system)?;
-        if let Ok(focused) = attribute(&system, "AXFocusedUIElement") {
-            if focused.type_of() == unsafe { AXUIElementGetTypeID() } {
-                unsafe { AXUIElementSetMessagingTimeout(focused.as_CFTypeRef(), 2.0) };
-                if let Ok(text) = selected_text(&focused) {
-                    if !text.trim().is_empty() {
-                        return Ok(text);
-                    }
-                }
-            }
+        if let Some(text) = attribute(&system, "AXFocusedUIElement")
+            .ok()
+            .and_then(selected_text)
+        {
+            return (focused_pid(&system)? == source_pid)
+                .then_some(text)
+                .ok_or_else(|| super::UNAVAILABLE.to_owned());
         }
-        // PDF viewers may support Copy without exposing their selected text
-        // through accessibility. Keep the original app focused until it copies.
+        // Terminals and PDF viewers may support Copy without exposing selected
+        // text through accessibility. Keep the original app focused until it copies.
         super::copy::read(source_pid, || focused_pid(&system) == Ok(source_pid))
     }
 }
@@ -255,6 +364,15 @@ mod macos {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_placeholders_are_not_selections() {
+        assert_eq!(
+            validate(" \u{200b}\u{fffc}\u{feff}".into()),
+            Err(UNAVAILABLE.into())
+        );
+        assert!(validate("日本\u{200b}語".into()).is_ok());
+    }
 
     #[test]
     fn selection_limit_matches_the_utf16_input_limit() {

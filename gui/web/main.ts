@@ -563,6 +563,10 @@ async function takePending(): Promise<void> {
       takePendingAgain = false;
       const pending = await invoke<{ text: string | null; error: string | null; selection: boolean; request: number } | null>('take_pending_clipboard');
       if (pending) {
+        // A shortcut popup can notify the main webview too. Only leave a
+        // document or camera when this window actually received a request.
+        if (documents?.active) await documents.close();
+        else if (camera?.active) await camera.close();
         loadPreferences();
         if (popup) await refreshStatus();
       }
@@ -846,13 +850,9 @@ async function init(): Promise<void> {
       void camera?.close();
     });
     await onClipboardRequest(() => {
-      if (!initialized) return;
-      if (documents?.active) void documents.close().then(takePending).catch(showError);
-      else if (camera?.active) void camera.close().then(takePending).catch(showError);
-      else void takePending().catch(showError);
+      if (initialized) void takePending().catch(showError);
     });
     await onWindowHidden(() => {
-      void documents?.close();
       void camera?.close();
       dialog.close();
       if (popup) {
