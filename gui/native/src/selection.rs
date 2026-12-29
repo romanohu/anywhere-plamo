@@ -255,16 +255,39 @@ mod macos {
         None
     }
 
-    fn focused_pid(system: &CFType) -> Result<i32, String> {
-        let app = attribute(system, "AXFocusedApplication")?;
-        if app.type_of() != unsafe { AXUIElementGetTypeID() } {
+    fn frontmost_pid() -> Option<i32> {
+        objc2_app_kit::NSWorkspace::sharedWorkspace()
+            .frontmostApplication()
+            .map(|app| app.processIdentifier())
+            .filter(|&pid| pid > 0)
+    }
+
+    fn application(pid: i32) -> Option<CFType> {
+        let raw = unsafe { AXUIElementCreateApplication(pid) };
+        (!raw.is_null()).then(|| unsafe { CFType::wrap_under_create_rule(raw) })
+    }
+
+    fn read_selection(
+        source_pid: i32,
+        frontmost: impl Fn() -> Option<i32>,
+        direct: impl FnOnce() -> Option<String>,
+        fallback: impl FnOnce() -> Option<String>,
+    ) -> Result<String, String> {
+        let still_focused = || frontmost() == Some(source_pid);
+        let mut text = direct();
+        if !still_focused() {
             return Err(super::UNAVAILABLE.into());
         }
-        let mut pid = 0;
-        if unsafe { AXUIElementGetPid(app.as_CFTypeRef(), &mut pid) } != 0 || pid <= 0 {
-            return Err(super::UNAVAILABLE.into());
+        if text.is_none() {
+            text = fallback();
+            if !still_focused() {
+                return Err(super::UNAVAILABLE.into());
+            }
         }
-        Ok(pid)
+        match text {
+            Some(text) => Ok(text),
+            None => super::copy::read(source_pid, still_focused),
+        }
     }
 
     pub(super) fn copy_menu_item(pid: i32) -> Option<CFType> {
@@ -273,11 +296,7 @@ mod macos {
             time::{Duration, Instant},
         };
 
-        let raw = unsafe { AXUIElementCreateApplication(pid) };
-        if raw.is_null() {
-            return None;
-        }
-        let app = unsafe { CFType::wrap_under_create_rule(raw) };
+        let app = application(pid)?;
         // Menu lookup must not strand selection translation in an unresponsive app.
         unsafe { AXUIElementSetMessagingTimeout(app.as_CFTypeRef(), 0.15) };
         let deadline = Instant::now() + Duration::from_millis(500);
@@ -346,18 +365,40 @@ mod macos {
         }
         let system = unsafe { CFType::wrap_under_create_rule(system) };
         unsafe { AXUIElementSetMessagingTimeout(system.as_CFTypeRef(), 2.0) };
-        let source_pid = focused_pid(&system)?;
-        if let Some(text) = attribute(&system, "AXFocusedUIElement")
-            .ok()
-            .and_then(selected_text)
-        {
-            return (focused_pid(&system)? == source_pid)
-                .then_some(text)
-                .ok_or_else(|| super::UNAVAILABLE.to_owned());
-        }
-        // Terminals and PDF viewers may support Copy without exposing selected
-        // text through accessibility. Keep the original app focused until it copies.
-        super::copy::read(source_pid, || focused_pid(&system) == Ok(source_pid))
+        // AXFocusedApplication can be unavailable even when the focused
+        // control exposes a selection. Track the keyboard recipient separately.
+        let source_pid = frontmost_pid().ok_or_else(|| super::UNAVAILABLE.to_owned())?;
+        read_selection(
+            source_pid,
+            frontmost_pid,
+            || {
+                let focused = attribute(&system, "AXFocusedUIElement").ok()?;
+                let mut pid = 0;
+                if focused.type_of() != unsafe { AXUIElementGetTypeID() }
+                    || unsafe { AXUIElementGetPid(focused.as_CFTypeRef(), &mut pid) } != 0
+                    || pid != source_pid
+                {
+                    return None;
+                }
+                selected_text(focused)
+            },
+            || {
+                let app = application(source_pid)?;
+                unsafe { AXUIElementSetMessagingTimeout(app.as_CFTypeRef(), 0.35) };
+                selected_text(attribute(&app, "AXFocusedUIElement").ok()?)
+            },
+        )
+    }
+
+    #[test]
+    fn selection_survives_a_missing_system_focus_but_not_an_app_switch() {
+        let read = |pid| read_selection(42, || pid, || None, || Some("selected text".into()));
+        assert_eq!(read(Some(42)).as_deref(), Ok("selected text"));
+        assert!(read(Some(43)).is_err());
+        assert!(read(None).is_err());
+        assert!(
+            read_selection(42, || Some(43), || Some("stale".into()), || unreachable!()).is_err()
+        );
     }
 }
 
